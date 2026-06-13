@@ -1,0 +1,4 @@
+.build/
+dist/
+Packaging/*.iconset/
+.DS_Store
