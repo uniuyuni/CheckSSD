@@ -15,6 +15,7 @@ CONTENTS_DIR="$APP_DIR/Contents"
 MACOS_DIR="$CONTENTS_DIR/MacOS"
 RESOURCES_DIR="$CONTENTS_DIR/Resources"
 
+rm -rf "$APP_DIR"
 mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
 
 cp "$ROOT_DIR/Packaging/Info.plist" "$CONTENTS_DIR/Info.plist"
@@ -23,10 +24,14 @@ chmod 755 "$MACOS_DIR/$PRODUCT_NAME"
 
 if [[ -f "$ROOT_DIR/Packaging/$PRODUCT_NAME.icns" ]]; then
     cp "$ROOT_DIR/Packaging/$PRODUCT_NAME.icns" "$RESOURCES_DIR/$PRODUCT_NAME.icns"
+else
+    echo "warning: Packaging/$PRODUCT_NAME.icns not found; the app will have no icon" >&2
 fi
 
 if command -v codesign >/dev/null 2>&1; then
     codesign --force --sign - "$APP_DIR" >/dev/null
+else
+    echo "warning: codesign not found; the app is not signed" >&2
 fi
 
 echo "$APP_DIR"

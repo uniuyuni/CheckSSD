@@ -2,22 +2,28 @@ import Foundation
 
 @MainActor
 final class CheckViewModel: ObservableObject {
-    @Published var selectedFolderURL: URL?
+    @Published private(set) var selectedFolderURL: URL?
     @Published var checksumEnabled = false
     @Published var parallelEnabled = false
-    @Published var state: CheckState = .idle
-    @Published var progress = CheckProgress()
-    @Published var logs: [LogEntry] = []
-    @Published var estimatedRemainingSeconds: TimeInterval?
+    @Published private(set) var state: CheckState = .idle
+    @Published private(set) var progress = CheckProgress()
+    @Published private(set) var logs: [LogEntry] = []
+    @Published private(set) var estimatedRemainingSeconds: TimeInterval?
 
     private let folderSelectionService = FolderSelectionService()
     private let runner = RefreshRunner()
     private var task: Task<Void, Never>?
     private let maxLogCount = 1_000
     private var runStartedAt: Date?
+    private var currentRunID: UUID?
+    private var runLog: RunLog?
 
     var canStart: Bool {
-        selectedFolderURL != nil && (state == .idle || state == .completed || state == .failed)
+        selectedFolderURL != nil && !isBusy
+    }
+
+    var isBusy: Bool {
+        state == .scanning || state == .running || state == .cancelling
     }
 
     var canCancel: Bool {
@@ -62,15 +68,15 @@ final class CheckViewModel: ObservableObject {
             "実行中"
         case .cancelling:
             "停止中"
+        case .cancelled:
+            "キャンセル (\(progress.processedFiles) / \(progress.totalFiles) ファイル)"
         case .completed:
             "完了"
-        case .failed:
-            "失敗"
         }
     }
 
     func selectFolder() {
-        guard !canCancel else {
+        guard !isBusy else {
             appendLog(.warning, "実行中はフォルダを変更できません。")
             return
         }
@@ -78,6 +84,7 @@ final class CheckViewModel: ObservableObject {
         if let url = folderSelectionService.selectFolder() {
             selectedFolderURL = url
             state = .idle
+            currentRunID = nil
             resetProgress()
             appendLog(.info, "フォルダ選択: \(url.path)")
         }
@@ -94,14 +101,18 @@ final class CheckViewModel: ObservableObject {
         }
 
         resetProgress()
-        runStartedAt = Date()
+        state = .scanning
+
+        let runID = UUID()
+        currentRunID = runID
+        let log = RunLog()
+        runLog = log
+
+        let runner = runner
+        let checksumEnabled = checksumEnabled
         let parallelism = parallelEnabled ? 2 : 1
-        appendLog(.info, "開始します。Checksum: \(checksumEnabled ? "有効" : "無効"), 並列処理: \(parallelEnabled ? "ON (2)" : "OFF")")
 
-        task?.cancel()
         task = Task { [weak self] in
-            guard let self else { return }
-
             let didAccess = folderURL.startAccessingSecurityScopedResource()
             defer {
                 if didAccess {
@@ -113,41 +124,9 @@ final class CheckViewModel: ObservableObject {
                 folderURL: folderURL,
                 checksumEnabled: checksumEnabled,
                 parallelism: parallelism,
-                onState: { [weak self] newState in
-                    self?.state = newState
-                    if newState == .completed || newState == .failed {
-                        self?.estimatedRemainingSeconds = nil
-                    }
-                },
-                onProgressPrepared: { [weak self] totalFiles, totalBytes, scanErrors in
-                    guard let self else { return }
-                    self.progress.totalFiles = totalFiles
-                    self.progress.totalBytes = totalBytes
-                    self.progress.scanErrorCount = scanErrors
-                },
-                onCurrentFile: { [weak self] path in
-                    self?.progress.currentPath = path
-                },
-                onBytesRead: { [weak self] bytes in
-                    guard let self else { return }
-                    self.progress.processedBytes = min(self.progress.totalBytes, self.progress.processedBytes + bytes)
-                    self.updateEstimatedRemainingTime()
-                },
-                onFileProcessed: { [weak self] in
-                    guard let self else { return }
-                    self.progress.processedFiles += 1
-                },
-                onReadError: { [weak self] in
-                    self?.progress.readErrorCount += 1
-                },
-                onChecksumMismatch: { [weak self] in
-                    self?.progress.checksumMismatchCount += 1
-                },
-                onScanErrors: { [weak self] count in
-                    self?.progress.scanErrorCount = count
-                },
-                onLog: { [weak self] entry in
-                    self?.appendLog(entry)
+                log: log,
+                onEvent: { [weak self] event in
+                    self?.handle(event, runID: runID)
                 }
             )
         }
@@ -167,12 +146,41 @@ final class CheckViewModel: ObservableObject {
         }
 
         state = .cancelling
-        appendLog(.warning, "停止要求を受け付けました。")
+        let entry = LogEntry(.warning, "停止要求を受け付けました。")
+        appendLog(entry)
+        if let warning = runLog?.append(entry) {
+            appendLog(warning)
+        }
         task?.cancel()
     }
 
     func clearLog() {
         logs.removeAll()
+    }
+
+    private func handle(_ event: RunEvent, runID: UUID) {
+        guard runID == currentRunID else {
+            return
+        }
+
+        switch event {
+        case let .state(newState):
+            // A state sent just before the cancel request must not undo it.
+            if state == .cancelling, newState == .scanning || newState == .running {
+                return
+            }
+            state = newState
+            if newState == .running {
+                runStartedAt = Date()
+            } else if !isBusy {
+                estimatedRemainingSeconds = nil
+            }
+        case let .progress(newProgress):
+            progress = newProgress
+            updateEstimatedRemainingTime()
+        case let .log(entry):
+            appendLog(entry)
+        }
     }
 
     private func resetProgress() {
@@ -182,25 +190,15 @@ final class CheckViewModel: ObservableObject {
     }
 
     private func updateEstimatedRemainingTime() {
-        guard let runStartedAt, progress.totalBytes > 0, progress.processedBytes > 0 else {
-            estimatedRemainingSeconds = nil
+        guard let runStartedAt else {
             return
         }
 
-        let elapsed = Date().timeIntervalSince(runStartedAt)
-        guard elapsed > 0 else {
-            estimatedRemainingSeconds = nil
-            return
-        }
-
-        let bytesPerSecond = Double(progress.processedBytes) / elapsed
-        guard bytesPerSecond > 0 else {
-            estimatedRemainingSeconds = nil
-            return
-        }
-
-        let remainingBytes = max(0, progress.totalBytes - progress.processedBytes)
-        estimatedRemainingSeconds = Double(remainingBytes) / bytesPerSecond
+        estimatedRemainingSeconds = estimateRemaining(
+            processedBytes: progress.processedBytes,
+            totalBytes: progress.totalBytes,
+            elapsed: Date().timeIntervalSince(runStartedAt)
+        )
     }
 
     private func appendLog(_ level: LogEntry.Level, _ message: String) {

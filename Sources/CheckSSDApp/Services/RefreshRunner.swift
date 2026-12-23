@@ -9,223 +9,201 @@ struct RefreshRunner: Sendable {
         self.reader = reader
     }
 
+    /// The final `.state` event is always the last event sent.
+    @concurrent
     func run(
         folderURL: URL,
         checksumEnabled: Bool,
         parallelism: Int,
-        onState: @escaping @Sendable @MainActor (CheckState) -> Void,
-        onProgressPrepared: @escaping @Sendable @MainActor (Int, Int64, Int) -> Void,
-        onCurrentFile: @escaping @Sendable @MainActor (String?) -> Void,
-        onBytesRead: @escaping @Sendable @MainActor (Int64) -> Void,
-        onFileProcessed: @escaping @Sendable @MainActor () -> Void,
-        onReadError: @escaping @Sendable @MainActor () -> Void,
-        onChecksumMismatch: @escaping @Sendable @MainActor () -> Void,
-        onScanErrors: @escaping @Sendable @MainActor (Int) -> Void,
-        onLog: @escaping @Sendable @MainActor (LogEntry) -> Void
+        log: RunLog,
+        onEvent: @escaping @Sendable @MainActor (RunEvent) -> Void
     ) async {
-        await onState(.scanning)
-        await onLog(LogEntry(.info, "スキャン開始: \(folderURL.path)"))
+        let reporter = Reporter(log: log, onEvent: onEvent)
+        await reporter.send(.state(.scanning))
+        await reporter.log(.info, "開始します。Checksum: \(checksumEnabled ? "有効" : "無効"), 並列処理: \(parallelism > 1 ? "ON (2)" : "OFF")")
 
-        let scanResult = scanner.scan(folderURL: folderURL)
+        // Never let a read download an iCloud file.
+        if setiopolicy_np(IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_PROCESS, IOPOL_MATERIALIZE_DATALESS_FILES_OFF) != 0 {
+            await reporter.log(.warning, "クラウドファイルの自動ダウンロードを無効にできません: \(String(cString: strerror(errno)))")
+        }
+
+        await reporter.log(.info, "スキャン開始: \(folderURL.path)")
+
+        let scan = scanner.scan(folderURL: folderURL)
         let passCount = checksumEnabled ? 2 : 1
-        let totalWorkBytes = scanResult.totalBytes * Int64(passCount)
+        let totalWorkBytes = scan.totalBytes * Int64(passCount)
 
-        await onProgressPrepared(scanResult.files.count, totalWorkBytes, scanResult.errors.count)
-        await onScanErrors(scanResult.errors.count)
-
-        for error in scanResult.errors {
-            await onLog(error)
+        await reporter.update(force: true) {
+            $0.totalFiles = scan.files.count
+            $0.totalBytes = totalWorkBytes
+            $0.scanErrorCount = scan.errors.count
+            $0.skippedCount = scan.skippedCount
+            $0.symlinkCount = scan.symlinkCount
         }
 
-        if Task.isCancelled {
-            await onState(.completed)
-            await onLog(LogEntry(.warning, "開始前にキャンセルされました。"))
-            return
+        for entry in scan.errors + scan.notes {
+            await reporter.log(entry)
         }
 
-        await onState(.running)
-        await onLog(LogEntry(.info, "対象ファイル数: \(scanResult.files.count), 総読み込み量: \(totalWorkBytes.byteCountText)"))
+        if !Task.isCancelled {
+            await reporter.send(.state(.running))
+            await reporter.log(.info, "対象ファイル数: \(scan.files.count), 総読み込み量: \(totalWorkBytes.byteCountText)")
+
+            await withTaskGroup(of: Void.self) { group in
+                var iterator = scan.files.makeIterator()
+
+                func submitNext() {
+                    guard !Task.isCancelled, let file = iterator.next() else {
+                        return
+                    }
+
+                    group.addTask {
+                        await process(file, passCount: passCount, reporter: reporter)
+                    }
+                }
+
+                for _ in 0..<min(2, max(1, parallelism)) {
+                    submitNext()
+                }
+
+                while await group.next() != nil {
+                    submitNext()
+                }
+            }
+        }
+
+        let cancelled = Task.isCancelled
+        await reporter.finish(
+            state: cancelled ? .cancelled : .completed,
+            message: cancelled ? "キャンセルしました。" : "完了しました。"
+        )
+    }
+
+    private func process(_ file: FileItem, passCount: Int, reporter: Reporter) async {
+        let path = file.url.path
+        await reporter.update { $0.currentPath = path }
+
+        var countedBytes: Int64 = 0
+        var entry: LogEntry?
+        var countOutcome: @Sendable (inout CheckProgress) -> Void = { _ in }
 
         do {
-            if max(1, parallelism) == 1 {
-                try await processSequentially(
-                    files: scanResult.files,
-                    checksumEnabled: checksumEnabled,
-                    onCurrentFile: onCurrentFile,
-                    onBytesRead: onBytesRead,
-                    onFileProcessed: onFileProcessed,
-                    onReadError: onReadError,
-                    onChecksumMismatch: onChecksumMismatch,
-                    onLog: onLog
-                )
-            } else {
-                try await processInParallel(
-                    files: scanResult.files,
-                    checksumEnabled: checksumEnabled,
-                    parallelism: min(2, max(1, parallelism)),
-                    onCurrentFile: onCurrentFile,
-                    onBytesRead: onBytesRead,
-                    onFileProcessed: onFileProcessed,
-                    onReadError: onReadError,
-                    onChecksumMismatch: onChecksumMismatch,
-                    onLog: onLog
-                )
+            var passes: [FileHashResult] = []
+            for _ in 0..<passCount {
+                var passBytes: Int64 = 0
+                passes.append(try await reader.readHash(url: file.url) { count in
+                    let added = min(Int64(count), file.size - passBytes)
+                    passBytes += added
+                    countedBytes += added
+                    await reporter.update { $0.processedBytes += added }
+                })
+            }
+
+            let first = passes[0]
+            let stable = passes.allSatisfy {
+                $0.before == first.before && $0.after == first.before && $0.bytesRead == file.size
+            }
+
+            if !stable {
+                countOutcome = { $0.changedCount += 1 }
+                entry = LogEntry(.warning, "読み込み中に変更: \(path)")
+            } else if passes.contains(where: { $0.hash != first.hash }) {
+                countOutcome = { $0.checksumMismatchCount += 1 }
+                entry = LogEntry(.error, "ハッシュ不一致: \(path)")
             }
         } catch is CancellationError {
-            await onState(.completed)
-            await onCurrentFile(nil)
-            await onLog(LogEntry(.warning, "キャンセルしました。"))
             return
         } catch {
-            await onState(.failed)
-            await onCurrentFile(nil)
-            await onLog(LogEntry(.error, "処理を継続できません: \(error.localizedDescription)"))
-            return
-        }
-
-        await onCurrentFile(nil)
-        await onState(.completed)
-        await onLog(LogEntry(.info, "完了しました。"))
-    }
-
-    private func processSequentially(
-        files: [FileItem],
-        checksumEnabled: Bool,
-        onCurrentFile: @escaping @Sendable @MainActor (String?) -> Void,
-        onBytesRead: @escaping @Sendable @MainActor (Int64) -> Void,
-        onFileProcessed: @escaping @Sendable @MainActor () -> Void,
-        onReadError: @escaping @Sendable @MainActor () -> Void,
-        onChecksumMismatch: @escaping @Sendable @MainActor () -> Void,
-        onLog: @escaping @Sendable @MainActor (LogEntry) -> Void
-    ) async throws {
-        for file in files {
-            try Task.checkCancellation()
-            let result = try await processFile(
-                file,
-                checksumEnabled: checksumEnabled,
-                onCurrentFile: onCurrentFile,
-                onBytesRead: onBytesRead
-            )
-            await apply(result, onFileProcessed: onFileProcessed, onReadError: onReadError, onChecksumMismatch: onChecksumMismatch, onLog: onLog)
-        }
-    }
-
-    private func processInParallel(
-        files: [FileItem],
-        checksumEnabled: Bool,
-        parallelism: Int,
-        onCurrentFile: @escaping @Sendable @MainActor (String?) -> Void,
-        onBytesRead: @escaping @Sendable @MainActor (Int64) -> Void,
-        onFileProcessed: @escaping @Sendable @MainActor () -> Void,
-        onReadError: @escaping @Sendable @MainActor () -> Void,
-        onChecksumMismatch: @escaping @Sendable @MainActor () -> Void,
-        onLog: @escaping @Sendable @MainActor (LogEntry) -> Void
-    ) async throws {
-        try await withThrowingTaskGroup(of: FileProcessResult.self) { group in
-            var iterator = files.makeIterator()
-            var runningTasks = 0
-
-            func submitNext() {
-                guard let file = iterator.next() else {
-                    return
-                }
-
-                runningTasks += 1
-                group.addTask {
-                    try await processFile(
-                        file,
-                        checksumEnabled: checksumEnabled,
-                        onCurrentFile: onCurrentFile,
-                        onBytesRead: onBytesRead
-                    )
-                }
-            }
-
-            for _ in 0..<parallelism {
-                submitNext()
-            }
-
-            while runningTasks > 0, let result = try await group.next() {
-                runningTasks -= 1
-                await apply(result, onFileProcessed: onFileProcessed, onReadError: onReadError, onChecksumMismatch: onChecksumMismatch, onLog: onLog)
-                try Task.checkCancellation()
-                submitNext()
+            switch ReadFailure(error) {
+            case .inaccessible:
+                countOutcome = { $0.skippedCount += 1 }
+                entry = LogEntry(.warning, "アクセス不可/消失: \(path) - \(errorDetail(error))")
+            case .cloudOnly:
+                countOutcome = { $0.skippedCount += 1 }
+                entry = LogEntry(.warning, "クラウドのみのためスキップ: \(path) - \(errorDetail(error))")
+            case .readError:
+                countOutcome = { $0.readErrorCount += 1 }
+                entry = LogEntry(.error, "読み込みエラー: \(path) - \(errorDetail(error))")
             }
         }
-    }
 
-    private func processFile(
-        _ file: FileItem,
-        checksumEnabled: Bool,
-        onCurrentFile: @escaping @Sendable @MainActor (String?) -> Void,
-        onBytesRead: @escaping @Sendable @MainActor (Int64) -> Void
-    ) async throws -> FileProcessResult {
-        await onCurrentFile(file.url.path)
-
-        do {
-            let first = try await reader.readHash(url: file.url) { count in
-                await onBytesRead(Int64(count))
-            }
-
-            if first.bytesRead < file.size {
-                await onBytesRead(file.size - first.bytesRead)
-            }
-
-            var checksumMismatch = false
-            var logs: [LogEntry] = []
-
-            if checksumEnabled {
-                let second = try await reader.readHash(url: file.url) { count in
-                    await onBytesRead(Int64(count))
-                }
-
-                if second.bytesRead < file.size {
-                    await onBytesRead(file.size - second.bytesRead)
-                }
-
-                if first.hash != second.hash {
-                    checksumMismatch = true
-                    logs.append(LogEntry(.error, "ハッシュ不一致: \(file.url.path)"))
-                }
-            }
-
-            return FileProcessResult(readError: false, checksumMismatch: checksumMismatch, logs: logs)
-        } catch is CancellationError {
-            throw CancellationError()
-        } catch {
-            return FileProcessResult(
-                readError: true,
-                checksumMismatch: false,
-                logs: [LogEntry(.error, "読み込みエラー: \(file.url.path) - \(error.localizedDescription)")]
-            )
+        let remainder = file.size * Int64(passCount) - countedBytes
+        let count = countOutcome
+        if let entry {
+            await reporter.log(entry)
         }
-    }
-
-    private func apply(
-        _ result: FileProcessResult,
-        onFileProcessed: @escaping @Sendable @MainActor () -> Void,
-        onReadError: @escaping @Sendable @MainActor () -> Void,
-        onChecksumMismatch: @escaping @Sendable @MainActor () -> Void,
-        onLog: @escaping @Sendable @MainActor (LogEntry) -> Void
-    ) async {
-        if result.readError {
-            await onReadError()
+        await reporter.update(force: entry != nil) {
+            $0.processedBytes += remainder
+            $0.processedFiles += 1
+            count(&$0)
         }
-
-        if result.checksumMismatch {
-            await onChecksumMismatch()
-        }
-
-        for log in result.logs {
-            await onLog(log)
-        }
-
-        await onFileProcessed()
     }
 }
 
-private struct FileProcessResult: Sendable {
-    let readError: Bool
-    let checksumMismatch: Bool
-    let logs: [LogEntry]
+/// Collects progress off the main actor and forwards it at most every 0.1 s.
+private actor Reporter {
+    private let runLog: RunLog
+    private let onEvent: @Sendable @MainActor (RunEvent) -> Void
+    private let interval: Duration = .milliseconds(100)
+    private var progress = CheckProgress()
+    private var lastSent: ContinuousClock.Instant?
+    private var trailing: Task<Void, Never>?
+    private var finished = false
+
+    init(log: RunLog, onEvent: @escaping @Sendable @MainActor (RunEvent) -> Void) {
+        runLog = log
+        self.onEvent = onEvent
+    }
+
+    func send(_ event: RunEvent) async {
+        await onEvent(event)
+    }
+
+    func log(_ level: LogEntry.Level, _ message: String) async {
+        await log(LogEntry(level, message))
+    }
+
+    func log(_ entry: LogEntry) async {
+        let warning = runLog.append(entry)
+        await send(.log(entry))
+        if let warning {
+            await send(.log(warning))
+        }
+    }
+
+    func update(force: Bool = false, _ change: @Sendable (inout CheckProgress) -> Void) async {
+        change(&progress)
+
+        if force || lastSent.map({ $0.duration(to: .now) >= interval }) ?? true {
+            await flush()
+        } else if trailing == nil {
+            // Keeps the current path up to date even if a read then stalls.
+            trailing = Task {
+                try? await Task.sleep(for: interval)
+                await flushTrailing()
+            }
+        }
+    }
+
+    func finish(state: CheckState, message: String) async {
+        finished = true
+        trailing?.cancel()
+        progress.currentPath = nil
+        await flush()
+        await log(.info, message)
+        await log(.info, "サマリ: ファイル \(progress.processedFiles)/\(progress.totalFiles), 読み込みエラー \(progress.readErrorCount), ハッシュ不一致 \(progress.checksumMismatchCount), 読み込み中に変更 \(progress.changedCount), スキップ \(progress.skippedCount), スキャンエラー \(progress.scanErrorCount), シンボリックリンク(対象外) \(progress.symlinkCount), ログ: \(runLog.isWritable ? runLog.url.path : "保存できませんでした")")
+        await send(.state(state))
+    }
+
+    private func flush() async {
+        lastSent = .now
+        await send(.progress(progress))
+    }
+
+    private func flushTrailing() async {
+        trailing = nil
+        if !finished {
+            await flush()
+        }
+    }
 }

@@ -7,11 +7,24 @@ extension Int64 {
 }
 
 extension DateFormatter {
-    static let logTime: DateFormatter = {
+    static let logTime = fixed("HH:mm:ss")
+    static let logFileName = fixed("yyyyMMdd-HHmmss")
+    static let logFileLine = fixed("yyyy-MM-dd HH:mm:ss")
+
+    private static func fixed(_ format: String) -> DateFormatter {
         let formatter = DateFormatter()
-        formatter.dateFormat = "HH:mm:ss"
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = format
         return formatter
-    }()
+    }
+}
+
+func estimateRemaining(processedBytes: Int64, totalBytes: Int64, elapsed: TimeInterval) -> TimeInterval? {
+    guard totalBytes > 0, processedBytes > 0, elapsed > 0 else {
+        return nil
+    }
+
+    return Double(max(0, totalBytes - processedBytes)) * elapsed / Double(processedBytes)
 }
 
 extension TimeInterval {

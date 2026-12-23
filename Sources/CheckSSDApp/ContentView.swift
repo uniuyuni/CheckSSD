@@ -16,6 +16,9 @@ struct ContentView: View {
             }
             .padding(20)
         }
+        .onDisappear {
+            viewModel.cancel()
+        }
     }
 
     private var controlBar: some View {
@@ -25,7 +28,7 @@ struct ContentView: View {
             } label: {
                 Label("フォルダ選択", systemImage: "folder")
             }
-            .disabled(viewModel.canCancel)
+            .disabled(viewModel.isBusy)
 
             Text(viewModel.selectedFolderText)
                 .lineLimit(1)
@@ -35,11 +38,11 @@ struct ContentView: View {
 
             Toggle("Checksum", isOn: $viewModel.checksumEnabled)
                 .toggleStyle(.checkbox)
-                .disabled(viewModel.canCancel)
+                .disabled(viewModel.isBusy)
 
             Toggle("並列処理", isOn: $viewModel.parallelEnabled)
                 .toggleStyle(.checkbox)
-                .disabled(viewModel.canCancel)
+                .disabled(viewModel.isBusy)
 
             Button {
                 viewModel.primaryAction()
@@ -90,6 +93,11 @@ struct ContentView: View {
                 statusItem("ハッシュ不一致", "\(viewModel.progress.checksumMismatchCount)")
                 statusItem("残り時間", viewModel.estimatedRemainingText)
             }
+
+            GridRow {
+                statusItem("読み込み中に変更", "\(viewModel.progress.changedCount)")
+                statusItem("スキップ", "\(viewModel.progress.skippedCount)")
+            }
         }
     }
 
@@ -139,7 +147,7 @@ struct ContentView: View {
                     RoundedRectangle(cornerRadius: 6)
                         .stroke(Color(nsColor: .separatorColor))
                 }
-                .onChange(of: viewModel.logs.count) {
+                .onChange(of: viewModel.logs.last?.id) {
                     guard let last = viewModel.logs.last else { return }
                     proxy.scrollTo(last.id, anchor: .bottom)
                 }

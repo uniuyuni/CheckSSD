@@ -14,6 +14,11 @@ let package = Package(
         .executableTarget(
             name: "CheckSSDApp",
             path: "Sources/CheckSSDApp"
+        ),
+        .testTarget(
+            name: "CheckSSDAppTests",
+            dependencies: ["CheckSSDApp"],
+            path: "Tests/CheckSSDAppTests"
         )
     ]
 )
